@@ -23,6 +23,8 @@ const MC_PORT = Number(process.env.MC_PORT) || 25565;
 const MC_USERNAME = (process.env.MC_USERNAME || '').trim();
 const MC_VERSION = (process.env.MC_VERSION || '').trim() || undefined;
 const MC_AUTH = (process.env.MC_AUTH || 'offline').trim();
+const MC_PASSWORD = (process.env.MC_PASSWORD || '').trim();
+const MC_LOGIN_DELAY_MS = Math.max(500, Number(process.env.MC_LOGIN_DELAY_MS) || 2500);
 
 const HIDE_SELF_FROM_LIST =
   String(process.env.HIDE_SELF_FROM_LIST || 'false').toLowerCase() === 'true';
@@ -43,6 +45,16 @@ const STEALTH_HEAD_PRIORITY = [
 ];
 const STEALTH_HEAD_SET = new Set(STEALTH_HEAD_PRIORITY);
 
+// Login chat patterns (stripped of § color codes)
+const LOGIN_PROMPT_RE =
+  /(?:please\s+(?:log\s*in|login|authenticate)|\/login\s*[<\[("']?\s*password|\/l\s*[<\[("']?\s*password|not logged in)/i;
+const LOGIN_SUCCESS_RE =
+  /\b(successfully logged in|logged in successfully|already logged in|already authenticated|you are now logged in|you are already logged|authentication successful|login successful)\b/i;
+const LOGIN_WRONG_RE =
+  /\b(wrong password|incorrect password|invalid password|password is incorrect)\b/i;
+const REGISTER_PROMPT_RE =
+  /(?:please\s+register|\/register\s*[<\[("']?\s*password|\/reg\s*[<\[("']?\s*password)/i;
+
 // --- Startup Validation ---
 const missingEnv = [];
 if (!DISCORD_TOKEN) missingEnv.push('DISCORD_TOKEN');
@@ -56,16 +68,32 @@ if (missingEnv.length > 0) {
 if (ALLOWED_USER_IDS.size === 0) {
   console.warn('Warning: ALLOWED_USER_ID is empty — !raw commands will be ignored until set.');
 }
+if (!MC_PASSWORD) {
+  console.warn('Warning: MC_PASSWORD is empty — auto-/login is disabled until set.');
+}
 
 // --- Runtime State ---
 let bot = null;
 let isSpawned = false;
 let mcState = 'Connecting';
+let stealthState = 'Waiting';
 let lastDisconnectReason = '';
 let reconnectTimer = null;
+
+// Per-connection auth & stealth state (reset on every reconnect)
 let isEquippingHead = false;
 let warnedMissingHead = false;
+let warnedRegisterPrompt = false;
+let lastEquipErrorAt = 0;
+let inventoryBound = false;
+let loginAttempts = 0;
+let loginConfirmed = false;
+let loginFailedPermanently = false;
+let lastLoginSentAt = 0;
+let loginTimer = null;
+let stealthCheckTimer = null;
 
+// Discord board state
 let statusMessageId = STATUS_MESSAGE_ID_ENV || loadState().messageId || null;
 let updateDebounceTimer = null;
 let isUpdatingBoard = false;
@@ -85,13 +113,37 @@ const rawCapture = {
 
 // --- Crash Protection ---
 process.on('unhandledRejection', (err) => {
-  console.error('Unhandled rejection:', err?.message || err);
+  console.error('Unhandled rejection:', redactSecrets(err?.message || err));
 });
 process.on('uncaughtException', (err) => {
-  console.error('Uncaught exception:', err?.message || err);
+  console.error('Uncaught exception:', redactSecrets(err?.message || err));
 });
 
-// --- Local State Helper ---
+// --- Helpers ---
+function redactSecrets(text, extraSecrets = []) {
+  let output = String(text || '');
+  const secrets = [...extraSecrets];
+  if (MC_PASSWORD) secrets.push(MC_PASSWORD);
+
+  for (const secret of secrets) {
+    if (secret && secret.length >= 3) {
+      output = output.split(secret).join('[redacted]');
+    }
+  }
+  return output;
+}
+
+function clearConnectionTimers() {
+  if (loginTimer) {
+    clearTimeout(loginTimer);
+    loginTimer = null;
+  }
+  if (stealthCheckTimer) {
+    clearTimeout(stealthCheckTimer);
+    stealthCheckTimer = null;
+  }
+}
+
 function loadState() {
   try {
     if (!fs.existsSync(STATE_FILE)) return {};
@@ -120,6 +172,7 @@ function sendHealth(req, res) {
   res.status(200).json({
     ok: true,
     mcState,
+    stealthState,
     playersOnline: getOnlinePlayers().length,
     uptimeSeconds: Math.floor(process.uptime()),
   });
@@ -132,7 +185,7 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`Keep-alive server listening on port ${PORT}`);
 });
 
-// --- Helper Functions ---
+// --- Player List & Embed ---
 function getOnlinePlayers() {
   if (!bot || !bot.players || !isSpawned) return [];
   const ownName = (bot.username || MC_USERNAME).toLowerCase();
@@ -157,11 +210,11 @@ function formatKickReason(reason) {
         }
       }
       const joined = parts.join('').replace(/§./g, '').trim();
-      if (joined) return joined;
+      if (joined) return redactSecrets(joined);
     }
-    return String(reason || 'Disconnected').replace(/§./g, '').trim();
+    return redactSecrets(String(reason || 'Disconnected').replace(/§./g, '').trim());
   } catch {
-    return String(reason || 'Disconnected').replace(/§./g, '').trim();
+    return redactSecrets(String(reason || 'Disconnected').replace(/§./g, '').trim());
   }
 }
 
@@ -225,12 +278,10 @@ const discord = new Client({
 });
 
 async function resolveStatusMessage(channel) {
-  // 1. Try saved / env message ID first
   if (statusMessageId) {
     try {
       return await channel.messages.fetch(statusMessageId);
     } catch (err) {
-      // Only forget the ID if the message was actually deleted (code 10008)
       if (err.code === 10008) {
         console.warn('Previous embed message was deleted; will recreate it once.');
         statusMessageId = null;
@@ -240,7 +291,6 @@ async function resolveStatusMessage(channel) {
     }
   }
 
-  // 2. Fallback scan of recent messages so Render restarts never create duplicates
   const recent = await channel.messages.fetch({ limit: 30 });
   const existing = recent.find(
     (msg) => msg.author.id === discord.user.id && msg.embeds.length > 0
@@ -298,7 +348,9 @@ async function updateStatusBoard(force = false) {
       const sent = await channel.send({ embeds: [embed] });
       statusMessageId = sent.id;
       saveState(sent.id);
-      console.log(`Created status box message ID: ${sent.id} (optional: add as STATUS_MESSAGE_ID on Render)`);
+      console.log(
+        `Created status box message ID: ${sent.id} (optional: add as STATUS_MESSAGE_ID on Render)`
+      );
     }
 
     lastBoardSignature = signature;
@@ -314,47 +366,126 @@ async function updateStatusBoard(force = false) {
   }
 }
 
-// --- Stealth Head Equip Logic ---
-async function ensureHeadEquipped(targetBot = bot) {
-  if (!targetBot || targetBot !== bot || !isSpawned || isEquippingHead) return;
-  if (!targetBot.inventory) return;
+// --- Stealth Head + Hold-Crouch Logic ---
+function hasStealthHeadEquipped(targetBot) {
+  if (!targetBot || !targetBot.inventory || !targetBot.inventory.slots) return false;
+  const headSlot = targetBot.getEquipmentDestSlot('head');
+  const worn = targetBot.inventory.slots[headSlot];
+  return Boolean(worn && STEALTH_HEAD_SET.has(worn.name));
+}
 
+function setCrouch(targetBot, shouldCrouch, force = false) {
+  if (!targetBot || bot !== targetBot || !isSpawned) return;
   try {
-    const headSlot = targetBot.getEquipmentDestSlot('head');
-    const currentlyWorn = targetBot.inventory.slots[headSlot];
-
-    if (currentlyWorn && STEALTH_HEAD_SET.has(currentlyWorn.name)) {
-      warnedMissingHead = false;
-      return;
+    if (force || targetBot.getControlState('sneak') !== shouldCrouch) {
+      targetBot.setControlState('sneak', shouldCrouch);
     }
-
-    const items = targetBot.inventory.items();
-    let bestItem = null;
-    for (const itemName of STEALTH_HEAD_PRIORITY) {
-      const match = items.find((item) => item.name === itemName);
-      if (match) {
-        bestItem = match;
-        break;
-      }
-    }
-
-    if (!bestItem) {
-      if (!warnedMissingHead) {
-        console.warn('No head/skull or carved_pumpkin found in bot inventory for Locator Bar hiding.');
-        warnedMissingHead = true;
-      }
-      return;
-    }
-
-    warnedMissingHead = false;
-    isEquippingHead = true;
-    await targetBot.equip(bestItem, 'head');
-    console.log(`Equipped ${bestItem.name} on head slot to hide location.`);
   } catch (err) {
-    console.warn('Could not equip head:', err?.message || err);
-  } finally {
-    isEquippingHead = false;
+    console.warn('Could not update crouch state:', err?.message || err);
   }
+}
+
+async function ensureStealthState(targetBot = bot, forceSneak = false) {
+  if (!targetBot || targetBot !== bot || !isSpawned) return;
+  if (!targetBot.inventory || !targetBot.inventory.slots) return;
+
+  // 1. If a stealth head is already equipped, stop crouching
+  if (hasStealthHeadEquipped(targetBot)) {
+    if (stealthState !== 'Head Equipped') {
+      const headSlot = targetBot.getEquipmentDestSlot('head');
+      const wornName = targetBot.inventory.slots[headSlot]?.name || 'head';
+      console.log(`Stealth active: wearing ${wornName} — crouch released.`);
+    }
+    stealthState = 'Head Equipped';
+    warnedMissingHead = false;
+    setCrouch(targetBot, false, forceSneak);
+    return;
+  }
+
+  // 2. Otherwise, hold crouch right away until a head is verified worn
+  setCrouch(targetBot, true, forceSneak);
+  stealthState = 'Crouching (No Head)';
+
+  if (isEquippingHead) return;
+
+  // 3. Look for a head/skull or carved pumpkin in inventory to equip
+  const items = targetBot.inventory.items();
+  let bestItem = null;
+  for (const itemName of STEALTH_HEAD_PRIORITY) {
+    const match = items.find((item) => item.name === itemName);
+    if (match) {
+      bestItem = match;
+      break;
+    }
+  }
+
+  if (!bestItem) {
+    if (!warnedMissingHead) {
+      console.log('No head/skull or carved_pumpkin yet — holding crouch until one is obtained.');
+      warnedMissingHead = true;
+    }
+    return;
+  }
+
+  warnedMissingHead = false;
+  isEquippingHead = true;
+  try {
+    await targetBot.equip(bestItem, 'head');
+    if (bot !== targetBot || !isSpawned) return;
+
+    // Only release crouch after confirming the head is actually in the helmet slot
+    if (hasStealthHeadEquipped(targetBot)) {
+      stealthState = 'Head Equipped';
+      setCrouch(targetBot, false, true);
+      console.log(`Equipped ${bestItem.name} on head slot — released crouch.`);
+    } else {
+      stealthState = 'Crouching (No Head)';
+      setCrouch(targetBot, true, true);
+    }
+  } catch (err) {
+    const now = Date.now();
+    if (now - lastEquipErrorAt > 30000) {
+      lastEquipErrorAt = now;
+      console.warn('Could not equip head yet (staying crouched):', err?.message || err);
+    }
+    if (bot === targetBot && isSpawned) {
+      stealthState = 'Crouching (No Head)';
+      setCrouch(targetBot, true, true);
+    }
+  } finally {
+    if (bot === targetBot) {
+      isEquippingHead = false;
+    }
+  }
+}
+
+// --- Auto /login Logic ---
+function scheduleAutoLogin(currentBot, delayMs = MC_LOGIN_DELAY_MS) {
+  if (!MC_PASSWORD || bot !== currentBot) return;
+  if (loginConfirmed || loginFailedPermanently || loginAttempts >= 2) return;
+  if (loginTimer) clearTimeout(loginTimer);
+
+  loginTimer = setTimeout(() => {
+    loginTimer = null;
+    sendAutoLogin(currentBot);
+  }, delayMs);
+}
+
+function sendAutoLogin(currentBot) {
+  if (!MC_PASSWORD || bot !== currentBot || !isSpawned) return;
+  if (loginConfirmed || loginFailedPermanently || loginAttempts >= 2) return;
+
+  const now = Date.now();
+  if (loginAttempts > 0 && now - lastLoginSentAt < 4000) return;
+
+  loginAttempts += 1;
+  lastLoginSentAt = now;
+  console.log(`Sending automatic /login command (attempt ${loginAttempts}/2)...`);
+  currentBot.chat(`/login ${MC_PASSWORD}`);
+
+  // Re-check crouch/head shortly after login in case a lobby teleport resets player state
+  setTimeout(() => ensureStealthState(currentBot, true), 1500);
+  setTimeout(() => ensureStealthState(currentBot, false), 4000);
 }
 
 // --- Raw Command Reply Capture ---
@@ -374,14 +505,7 @@ function flushRawCapture() {
 
   if (!channel || lines.length === 0) return;
 
-  let text = lines.join('\n').replace(/`/g, "'");
-  if (isAuthCmd) {
-    for (const secret of secrets) {
-      if (secret.length >= 3) {
-        text = text.split(secret).join('[redacted]');
-      }
-    }
-  }
+  let text = redactSecrets(lines.join('\n').replace(/`/g, "'"), isAuthCmd ? secrets : []);
   if (text.length > 1800) text = text.slice(0, 1800) + '\n...';
 
   channel
@@ -414,9 +538,22 @@ function connectToMinecraft() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
+  clearConnectionTimers();
 
-  mcState = lastDisconnectReason ? 'Reconnecting' : 'Connecting';
+  // Reset per-connection auth & stealth flags
   isSpawned = false;
+  isEquippingHead = false;
+  warnedMissingHead = false;
+  warnedRegisterPrompt = false;
+  lastEquipErrorAt = 0;
+  inventoryBound = false;
+  loginAttempts = 0;
+  loginConfirmed = false;
+  loginFailedPermanently = false;
+  lastLoginSentAt = 0;
+  stealthState = 'Waiting';
+  mcState = lastDisconnectReason ? 'Reconnecting' : 'Connecting';
+
   scheduleBoardUpdate(300);
 
   console.log(`Connecting to ${MC_HOST}:${MC_PORT} as ${MC_USERNAME}...`);
@@ -439,18 +576,38 @@ function connectToMinecraft() {
     console.log(`Spawned as ${currentBot.username} on ${MC_HOST}:${MC_PORT}`);
 
     scheduleBoardUpdate(1200);
-    setTimeout(() => ensureHeadEquipped(currentBot), 1500);
+
+    // Watch inventory changes so picking up/receiving or losing a head reacts immediately
+    if (!inventoryBound && currentBot.inventory) {
+      inventoryBound = true;
+      currentBot.inventory.on('updateSlot', () => {
+        if (bot !== currentBot || !isSpawned || isEquippingHead) return;
+        if (stealthCheckTimer) clearTimeout(stealthCheckTimer);
+        stealthCheckTimer = setTimeout(() => {
+          stealthCheckTimer = null;
+          ensureStealthState(currentBot, false);
+        }, 250);
+      });
+    }
+
+    // Apply stealth right away (holds crouch unless a head is already worn)
+    ensureStealthState(currentBot, true);
+
+    // Queue automatic /login once per connection
+    if (MC_PASSWORD && !loginConfirmed && !loginFailedPermanently && loginAttempts === 0) {
+      scheduleAutoLogin(currentBot, MC_LOGIN_DELAY_MS);
+    }
   });
 
   currentBot.on('respawn', () => {
     if (bot !== currentBot) return;
-    setTimeout(() => ensureHeadEquipped(currentBot), 1500);
+    setTimeout(() => ensureStealthState(currentBot, true), 500);
   });
 
   currentBot.on('playerCollect', (collector) => {
     if (bot !== currentBot) return;
     if (currentBot.entity && collector && collector.id === currentBot.entity.id) {
-      setTimeout(() => ensureHeadEquipped(currentBot), 600);
+      setTimeout(() => ensureStealthState(currentBot, false), 400);
     }
   });
 
@@ -472,6 +629,36 @@ function connectToMinecraft() {
     if (rawCapture.active && rawCapture.lines.length < 5) {
       rawCapture.lines.push(clean);
     }
+
+    // Auto-login state tracking
+    if (LOGIN_PROMPT_RE.test(clean)) {
+      if (MC_PASSWORD && !loginConfirmed && !loginFailedPermanently && loginAttempts < 2) {
+        const delay = loginAttempts === 0 ? 800 : 1200;
+        scheduleAutoLogin(currentBot, delay);
+      }
+    } else if (LOGIN_WRONG_RE.test(clean)) {
+      loginFailedPermanently = true;
+      if (loginTimer) {
+        clearTimeout(loginTimer);
+        loginTimer = null;
+      }
+      console.error('Auto-login rejected by server — check MC_PASSWORD in Render env.');
+    } else if (LOGIN_SUCCESS_RE.test(clean)) {
+      if (!loginConfirmed) {
+        loginConfirmed = true;
+        if (loginTimer) {
+          clearTimeout(loginTimer);
+          loginTimer = null;
+        }
+        console.log('Server confirmed login.');
+        setTimeout(() => ensureStealthState(currentBot, true), 1200);
+      }
+    } else if (REGISTER_PROMPT_RE.test(clean) && !warnedRegisterPrompt) {
+      warnedRegisterPrompt = true;
+      console.warn(
+        'Server asked to /register — send "!raw /register <password> <password>" if this account is new.'
+      );
+    }
   });
 
   currentBot.on('kicked', (reason) => {
@@ -479,13 +666,15 @@ function connectToMinecraft() {
     lastDisconnectReason = formatKickReason(reason);
     isSpawned = false;
     mcState = 'Offline';
+    stealthState = 'Waiting';
+    clearConnectionTimers();
     console.warn(`Kicked: ${lastDisconnectReason}`);
     scheduleBoardUpdate(400);
   });
 
   currentBot.on('error', (err) => {
     if (bot !== currentBot) return;
-    lastDisconnectReason = err?.message || 'Connection error';
+    lastDisconnectReason = redactSecrets(err?.message || 'Connection error');
     console.error('Minecraft error:', lastDisconnectReason);
   });
 
@@ -493,6 +682,8 @@ function connectToMinecraft() {
     if (bot !== currentBot) return;
     isSpawned = false;
     mcState = 'Reconnecting';
+    stealthState = 'Waiting';
+    clearConnectionTimers();
     flushRawCapture();
     scheduleBoardUpdate(500);
     scheduleReconnect();
@@ -506,17 +697,17 @@ discord.once(Events.ClientReady, async () => {
   await updateStatusBoard(true);
   connectToMinecraft();
 
-  // Safety-net sync (catches silent tab-list updates & re-equips head if missing)
+  // Safety-net sync for player board and crouch/head state
   if (!maintenanceInterval) {
     maintenanceInterval = setInterval(() => {
       if (!isSpawned) return;
-      ensureHeadEquipped(bot);
+      ensureStealthState(bot, false);
 
       const currentSnapshot = getOnlinePlayers().join(',');
       if (currentSnapshot !== lastPolledPlayers) {
         scheduleBoardUpdate(500);
       }
-    }, 15000);
+    }, 3000);
   }
 });
 
@@ -552,6 +743,15 @@ discord.on(Events.MessageCreate, async (message) => {
   }
 
   try {
+    // Prevent auto-login timer from double-sending if you run /login manually
+    if (/^\/(login|l)\b/i.test(rawCmd)) {
+      loginAttempts = 2;
+      if (loginTimer) {
+        clearTimeout(loginTimer);
+        loginTimer = null;
+      }
+    }
+
     startRawCapture(message.channel, isAuthCmd, rawCmd);
     bot.chat(rawCmd);
 
@@ -566,10 +766,10 @@ discord.on(Events.MessageCreate, async (message) => {
       await message.react('✅').catch(() => {});
     }
 
-    // Re-check head slot shortly after (helps after /login or /give commands)
-    setTimeout(() => ensureHeadEquipped(bot), 3000);
+    // Re-check stealth head/crouch shortly after command execution
+    setTimeout(() => ensureStealthState(bot, false), 2500);
   } catch (err) {
-    console.error('Failed to send !raw command:', err?.message || err);
+    console.error('Failed to send !raw command:', redactSecrets(err?.message || err));
     if (!isAuthCmd) await message.react('❌').catch(() => {});
   }
 });
