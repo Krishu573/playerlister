@@ -81,6 +81,8 @@ let lastDisconnectReason = '';
 let reconnectTimer = null;
 
 // Per-connection auth & stealth state (reset on every reconnect)
+let spawnCount = 0;
+let isDead = false;
 let isEquippingHead = false;
 let warnedMissingHead = false;
 let warnedRegisterPrompt = false;
@@ -173,6 +175,8 @@ function sendHealth(req, res) {
     ok: true,
     mcState,
     stealthState,
+    isDead,
+    spawnCount,
     playersOnline: getOnlinePlayers().length,
     uptimeSeconds: Math.floor(process.uptime()),
   });
@@ -197,25 +201,76 @@ function getOnlinePlayers() {
     .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
-function formatKickReason(reason) {
-  try {
-    const obj = typeof reason === 'string' ? JSON.parse(reason) : reason;
-    if (obj && typeof obj === 'object') {
-      const parts = [];
-      if (typeof obj.text === 'string' && obj.text) parts.push(obj.text);
-      if (Array.isArray(obj.extra)) {
-        for (const extra of obj.extra) {
-          if (typeof extra === 'string') parts.push(extra);
-          else if (extra && typeof extra.text === 'string') parts.push(extra.text);
-        }
+function extractChatText(node, depth = 0) {
+  if (node == null || depth > 12) return '';
+  if (typeof node === 'string') {
+    if (depth === 0 && (node.startsWith('{') || node.startsWith('['))) {
+      try {
+        return extractChatText(JSON.parse(node), depth + 1);
+      } catch {
+        return node;
       }
-      const joined = parts.join('').replace(/§./g, '').trim();
-      if (joined) return redactSecrets(joined);
     }
-    return redactSecrets(String(reason || 'Disconnected').replace(/§./g, '').trim());
-  } catch {
-    return redactSecrets(String(reason || 'Disconnected').replace(/§./g, '').trim());
+    return node;
   }
+  if (typeof node === 'number' || typeof node === 'boolean') return String(node);
+  if (Array.isArray(node)) {
+    return node.map((item) => extractChatText(item, depth + 1)).join('');
+  }
+  if (typeof node === 'object') {
+    // Unwrap prismarine-nbt tagged values ({ type, value }) used in 1.20.5+/1.21+
+    if (typeof node.type === 'string' && Object.prototype.hasOwnProperty.call(node, 'value')) {
+      if (node.type === 'list' && node.value && Array.isArray(node.value.value)) {
+        return extractChatText(node.value.value, depth + 1);
+      }
+      return extractChatText(node.value, depth + 1);
+    }
+
+    const parts = [];
+    if (node[''] !== undefined) parts.push(extractChatText(node[''], depth + 1));
+
+    const textVal = node.text !== undefined ? extractChatText(node.text, depth + 1) : '';
+    if (textVal) parts.push(textVal);
+
+    if (node.translate !== undefined && !textVal) {
+      const tpl = extractChatText(node.translate, depth + 1);
+      if (node.with !== undefined && node.with !== null) {
+        const rawWith = node.with;
+        const unwrappedWith =
+          rawWith.type === 'list' && rawWith.value && Array.isArray(rawWith.value.value)
+            ? rawWith.value.value
+            : Array.isArray(rawWith)
+              ? rawWith
+              : [rawWith];
+        const args = unwrappedWith.map((w) => extractChatText(w, depth + 1)).filter(Boolean);
+        parts.push(
+          tpl.includes('%') ? `${tpl} [${args.join(', ')}]` : `${tpl} ${args.join(' ')}`.trim()
+        );
+      } else {
+        parts.push(tpl);
+      }
+    } else if (node.with !== undefined && node.with !== null) {
+      parts.push(extractChatText(node.with, depth + 1));
+    }
+
+    if (node.extra !== undefined) parts.push(extractChatText(node.extra, depth + 1));
+    return parts.join('');
+  }
+  return '';
+}
+
+function formatKickReason(reason) {
+  const extracted = extractChatText(reason).replace(/§./g, '').replace(/\s+/g, ' ').trim();
+  if (extracted) return redactSecrets(extracted);
+
+  try {
+    const fallback = JSON.stringify(reason);
+    if (fallback && fallback !== '{}') {
+      return redactSecrets(fallback.slice(0, 220));
+    }
+  } catch {}
+
+  return redactSecrets(String(reason || 'Disconnected').replace(/§./g, '').trim());
 }
 
 function buildPlayersEmbed() {
@@ -387,6 +442,19 @@ function setCrouch(targetBot, shouldCrouch, force = false) {
 
 async function ensureStealthState(targetBot = bot, forceSneak = false) {
   if (!targetBot || targetBot !== bot || !isSpawned) return;
+
+  // Skip crouch and head-equip logic while on the death screen
+  if (isDead || (targetBot.health !== undefined && targetBot.health <= 0)) {
+    if (stealthState !== 'Dead (Death Screen)') {
+      console.log('Bot is on the death screen — skipping crouch and head equip.');
+    }
+    isDead = true;
+    stealthState = 'Dead (Death Screen)';
+    warnedMissingHead = false;
+    setCrouch(targetBot, false, false);
+    return;
+  }
+
   if (!targetBot.inventory || !targetBot.inventory.slots) return;
 
   // 1. If a stealth head is already equipped, stop crouching
@@ -431,7 +499,7 @@ async function ensureStealthState(targetBot = bot, forceSneak = false) {
   isEquippingHead = true;
   try {
     await targetBot.equip(bestItem, 'head');
-    if (bot !== targetBot || !isSpawned) return;
+    if (bot !== targetBot || !isSpawned || isDead) return;
 
     // Only release crouch after confirming the head is actually in the helmet slot
     if (hasStealthHeadEquipped(targetBot)) {
@@ -448,7 +516,7 @@ async function ensureStealthState(targetBot = bot, forceSneak = false) {
       lastEquipErrorAt = now;
       console.warn('Could not equip head yet (staying crouched):', err?.message || err);
     }
-    if (bot === targetBot && isSpawned) {
+    if (bot === targetBot && isSpawned && !isDead) {
       stealthState = 'Crouching (No Head)';
       setCrouch(targetBot, true, true);
     }
@@ -542,6 +610,8 @@ function connectToMinecraft() {
 
   // Reset per-connection auth & stealth flags
   isSpawned = false;
+  spawnCount = 0;
+  isDead = false;
   isEquippingHead = false;
   warnedMissingHead = false;
   warnedRegisterPrompt = false;
@@ -564,6 +634,8 @@ function connectToMinecraft() {
     username: MC_USERNAME,
     version: MC_VERSION,
     auth: MC_AUTH,
+    respawn: false,             // Stay on the death screen instead of auto-respawning
+    checkTimeoutInterval: 60000 // Allow up to 60s before timing out on lag spikes
   });
 
   bot = currentBot;
@@ -573,7 +645,18 @@ function connectToMinecraft() {
     isSpawned = true;
     mcState = 'Online';
     lastDisconnectReason = '';
-    console.log(`Spawned as ${currentBot.username} on ${MC_HOST}:${MC_PORT}`);
+    spawnCount += 1;
+
+    const pos = currentBot.entity?.position;
+    const coords = pos
+      ? ` at ${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)}`
+      : '';
+    const dim = currentBot.game?.dimension || 'unknown';
+    console.log(
+      spawnCount === 1
+        ? `Spawned as ${currentBot.username} on ${MC_HOST}:${MC_PORT} (${dim}${coords})`
+        : `Re-spawned / world changed #${spawnCount} (${dim}${coords})`
+    );
 
     scheduleBoardUpdate(1200);
 
@@ -581,7 +664,7 @@ function connectToMinecraft() {
     if (!inventoryBound && currentBot.inventory) {
       inventoryBound = true;
       currentBot.inventory.on('updateSlot', () => {
-        if (bot !== currentBot || !isSpawned || isEquippingHead) return;
+        if (bot !== currentBot || !isSpawned || isEquippingHead || isDead) return;
         if (stealthCheckTimer) clearTimeout(stealthCheckTimer);
         stealthCheckTimer = setTimeout(() => {
           stealthCheckTimer = null;
@@ -590,7 +673,7 @@ function connectToMinecraft() {
       });
     }
 
-    // Apply stealth right away (holds crouch unless a head is already worn)
+    // Apply stealth right away (skips if already dead, otherwise crouches until head is worn)
     ensureStealthState(currentBot, true);
 
     // Queue automatic /login once per connection
@@ -599,13 +682,53 @@ function connectToMinecraft() {
     }
   });
 
+  currentBot.on('health', () => {
+    if (bot !== currentBot) return;
+    if (currentBot.health !== undefined && currentBot.health <= 0) {
+      if (!isDead) {
+        isDead = true;
+        stealthState = 'Dead (Death Screen)';
+        warnedMissingHead = false;
+        setCrouch(currentBot, false, false);
+        console.log('Health reached 0 — staying on death screen while tracking players.');
+      }
+    } else if (isDead && currentBot.health > 0) {
+      isDead = false;
+      console.log('Bot is alive again — resuming stealth checks.');
+      setTimeout(() => ensureStealthState(currentBot, true), 500);
+    }
+  });
+
+  currentBot.on('death', () => {
+    if (bot !== currentBot) return;
+    isDead = true;
+    stealthState = 'Dead (Death Screen)';
+    warnedMissingHead = false;
+    setCrouch(currentBot, false, false);
+
+    const pos = currentBot.entity?.position;
+    const coords = pos
+      ? ` at ${Math.round(pos.x)}, ${Math.round(pos.y)}, ${Math.round(pos.z)}`
+      : '';
+    console.warn(`Bot died${coords} — staying on the death screen while tracking players.`);
+  });
+
   currentBot.on('respawn', () => {
     if (bot !== currentBot) return;
-    setTimeout(() => ensureStealthState(currentBot, true), 500);
+    setTimeout(() => {
+      if (bot !== currentBot || !isSpawned) return;
+      if (currentBot.health !== undefined && currentBot.health <= 0) {
+        isDead = true;
+        stealthState = 'Dead (Death Screen)';
+        return;
+      }
+      isDead = false;
+      ensureStealthState(currentBot, true);
+    }, 500);
   });
 
   currentBot.on('playerCollect', (collector) => {
-    if (bot !== currentBot) return;
+    if (bot !== currentBot || isDead) return;
     if (currentBot.entity && collector && collector.id === currentBot.entity.id) {
       setTimeout(() => ensureStealthState(currentBot, false), 400);
     }
@@ -628,6 +751,17 @@ function connectToMinecraft() {
 
     if (rawCapture.active && rawCapture.lines.length < 5) {
       rawCapture.lines.push(clean);
+    }
+
+    // Diagnostic logs for deaths and post-login server replies
+    const botNameLower = (currentBot.username || MC_USERNAME).toLowerCase();
+    if (
+      clean.toLowerCase().includes(botNameLower) &&
+      /(died|slain|killed|shot|blown|blew up|fell|drowned|burned|burnt|lava|void|starved|suffocat|hit the ground|tried to swim|withered|crushed|squished|kinetic|frozen|magic)/i.test(clean)
+    ) {
+      console.warn(`Death message: ${redactSecrets(clean)}`);
+    } else if (!loginConfirmed && loginAttempts > 0 && Date.now() - lastLoginSentAt < 10000) {
+      console.log(`Post-login chat: ${redactSecrets(clean).slice(0, 140)}`);
     }
 
     // Auto-login state tracking
@@ -678,13 +812,14 @@ function connectToMinecraft() {
     console.error('Minecraft error:', lastDisconnectReason);
   });
 
-  currentBot.on('end', () => {
+  currentBot.on('end', (reason) => {
     if (bot !== currentBot) return;
     isSpawned = false;
     mcState = 'Reconnecting';
     stealthState = 'Waiting';
     clearConnectionTimers();
     flushRawCapture();
+    console.warn(`Disconnected (end): ${redactSecrets(reason || 'no reason given')}`);
     scheduleBoardUpdate(500);
     scheduleReconnect();
   });
